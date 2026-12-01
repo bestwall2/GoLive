@@ -1,4 +1,4 @@
-import subprocess, threading, os, time, logging, json, sys, signal, re, html, hmac
+import subprocess, threading, os, time, logging, json, sys, signal, re, html, hmac, gc
 from collections import deque
 import requests
 from flask import Flask, request, jsonify, Response
@@ -48,6 +48,17 @@ STOP_WAIT_SECONDS = int(os.environ.get("RELAY_STOP_WAIT", "20"))
 RENEW_SECONDS = int(os.environ.get("RELAY_RENEW_SECONDS", str(3 * 3600 + 55 * 60)))  # 3h55m
 
 CONTROL_SECRET = os.environ.get("CONTROL_SECRET", "changeme")
+
+# ── Runaway-pipeline memory guard ──
+# Checked every MEM_CHECK_INTERVAL seconds against the COMBINED RSS of both
+# ffmpeg procs in a Pipeline. If it's over the cap, we force a clean restart
+# ourselves (same path as the error-rate guard) instead of letting the
+# kernel OOM-killer pick a process to SIGKILL.
+MAX_PIPELINE_RSS_MB = int(os.environ.get("RELAY_MAX_PIPELINE_RSS_MB", "1500"))
+MEM_CHECK_INTERVAL = int(os.environ.get("RELAY_MEM_CHECK_INTERVAL", "5"))
+
+# ── Persistence ──
+STATE_FILE = os.environ.get("RELAY_STATE_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "channels_state.json"))
 
 # Channel registry — everything (including the token) lives here, entered
 # through the dashboard. Nothing is ever hardcoded in this file.
@@ -110,6 +121,26 @@ def get_dash_preview(access_token, live_video_id):
         fields="dash_preview_url,status,secure_stream_url",
     )
 
+
+def clean_vps_ram():
+    """Release what we can back to the OS between cycles: force a GC pass,
+    flush dirty pages, then ask the kernel to drop its page/dentry/inode
+    caches. drop_caches needs root and silently no-ops (EPERM/ENOENT) under
+    a container without it — that's fine, gc+sync still help."""
+    try:
+        gc.collect()
+    except Exception as e:
+        log.warning(f"gc.collect failed: {e}")
+    try:
+        subprocess.run(["sync"], timeout=10)
+    except Exception as e:
+        log.warning(f"sync failed: {e}")
+    try:
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("3\n")
+    except Exception as e:
+        log.info(f"drop_caches skipped ({e})")
+
 # ─────────────────────────────────────────
 # Pipeline (cross-platform: no bash, no process groups)
 # "-max_interleave_delta", "0", i remove it because it make isuss with vps ram , but its very imp for stable stream 
@@ -132,7 +163,7 @@ class Pipeline:
         ]
         cmd2 = [
             "ffmpeg", "-re", "-f", "mpegts", "-i", "-",
-            "-max_muxing_queue_size", "1024", "-max_interleave_delta", "0", 
+            "-max_muxing_queue_size", "1024", 
             "-c:v", "copy", "-vsync", "passthrough",
             "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
             "-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0",
@@ -176,6 +207,20 @@ class Pipeline:
             self.p1.kill()
         self.p1.wait()
         return r
+
+    def rss_mb(self):
+        """Combined resident set size of both ffmpeg procs, in MB. 0 if unreadable."""
+        total_kb = 0
+        for p in self.procs:
+            try:
+                with open(f"/proc/{p.pid}/status", "r") as f:
+                    for line in f:
+                        if line.startswith("VmRSS:"):
+                            total_kb += int(line.split()[1])
+                            break
+            except Exception:
+                continue
+        return total_kb / 1024.0
 
 
 def kill_process_group(proc, timeout=5):
@@ -312,6 +357,89 @@ def _is_running(channel_id):
         c = channels.get(channel_id)
         return bool(c and c["running"])
 
+# ─────────────────────────────────────────
+# Persistence (save/reload channel registry across restarts)
+# ─────────────────────────────────────────
+
+def _serializable_channel(c):
+    return {
+        "name": c["name"],
+        "access_token": c["access_token"],
+        "page_id": c["page_id"],
+        "input_url": c["input_url"],
+        "img_url": c.get("img_url", ""),
+        "running": bool(c["running"]),
+        "uid": c["uid"],
+    }
+
+
+def save_state():
+    try:
+        with channels_lock:
+            data = {
+                "channels": {cid: _serializable_channel(c) for cid, c in channels.items()},
+                "uid": rotation["uid"],
+            }
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        log.warning(f"save_state failed: {e}")
+
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r") as f:
+            data = json.load(f)
+    except Exception as e:
+        log.warning(f"load_state failed to read {STATE_FILE}: {e}")
+        return
+
+    to_start = []
+    with channels_lock:
+        for cid, saved in data.get("channels", {}).items():
+            uid = saved.get("uid") or _next_uid_locked()
+            channels[cid] = {
+                "name": saved.get("name", ""),
+                "access_token": saved.get("access_token", ""),
+                "page_id": saved.get("page_id", "me"),
+                "input_url": saved.get("input_url", ""),
+                "img_url": saved.get("img_url", ""),
+                "running": False,
+                "process": None,
+                "live_video_id": None,
+                "stream_url": None,
+                "video_created_at": None,
+                "status": "stopped",
+                "restarts": 0,
+                "thread": None,
+                "queued": False,
+                "uid": uid,
+                "active": {
+                    "name": saved.get("name", ""),
+                    "access_token": saved.get("access_token", ""),
+                    "page_id": saved.get("page_id", "me"),
+                    "input_url": saved.get("input_url", ""),
+                },
+            }
+        rotation["uid"] = max(rotation["uid"], data.get("uid", 0))
+        was_running = [cid for cid, saved in data.get("channels", {}).items() if saved.get("running")]
+        if was_running:
+            now = time.time()
+            _begin_group_locked(now)
+            for cid in was_running:
+                c = channels.get(cid)
+                if c:
+                    to_start.append((cid, _launch_locked(cid, c)))
+
+    log.info(f"Loaded {len(channels)} channel(s) from {STATE_FILE}; resuming {len(to_start)}")
+    for cid, t in to_start:
+        log.info(f"[{cid}] Resuming after restart")
+        t.start()
+
 
 def run_channel(channel_id):
     refresh = False   # first cycle uses the group's active settings; every later
@@ -330,6 +458,9 @@ def run_channel(channel_id):
             input_url = act["input_url"]
             name = act["name"]
             my_gen = rotation["gen"]
+
+        # ── free up memory before starting this cycle's live video ──
+        clean_vps_ram()
 
         # ── create a fresh live video for this ~4h cycle ──
         log.info(f"[{channel_id}] Creating live video via Graph API...")
@@ -416,8 +547,29 @@ def run_channel(channel_id):
                 for _ in iter(proc.stdout.readline, b''):
                     pass
 
+            def _watch_memory(proc=proc, force_restart=force_restart,
+                               session_start=session_start):
+                # Give ffmpeg a moment to actually allocate before judging it,
+                # then poll its RSS and pull the plug ourselves well before the
+                # kernel OOM-killer would ever need to step in.
+                while proc.poll() is None and not force_restart.is_set():
+                    time.sleep(MEM_CHECK_INTERVAL)
+                    if time.time() - session_start < STARTUP_GRACE_SECONDS:
+                        continue
+                    rss = proc.rss_mb()
+                    if rss and rss >= MAX_PIPELINE_RSS_MB:
+                        log.warning(
+                            f"[{channel_id}] Pipeline RSS {rss:.0f}MB >= "
+                            f"{MAX_PIPELINE_RSS_MB}MB cap — forcing reconnect "
+                            f"before the OOM killer gets involved"
+                        )
+                        force_restart.set()
+                        return
+
             reader = threading.Thread(target=_read_output, daemon=True)
             reader.start()
+            mem_watch = threading.Thread(target=_watch_memory, daemon=True)
+            mem_watch.start()
 
             renew_due = False
             while proc.poll() is None:
@@ -440,6 +592,7 @@ def run_channel(channel_id):
 
             proc.wait()
             reader.join(timeout=5)
+            mem_watch.join(timeout=5)
             try:
                 proc.stdout.close()
             except Exception:
@@ -467,6 +620,9 @@ def run_channel(channel_id):
                         f"on same live video after {RECONNECT_DELAY}s")
             log.warning(f"[{channel_id}] output tail:\n{output_tail[-1500:].decode(errors='replace')}")
 
+            # ── free up memory before the reconnect / retry ──
+            clean_vps_ram()
+
             stopped_during_wait = False
             for _ in range(RECONNECT_DELAY):
                 if not _is_running(channel_id):
@@ -478,13 +634,15 @@ def run_channel(channel_id):
                 break
             # loop back: relaunch on the SAME stream_url
 
-        # ── end this cycle's live video ──
+        # ── end this cycle's live video, then free memory before anything else ──
         safe_end_live_video(access_token, live_video_id)
+        clean_vps_ram()
 
         if reason in ("stopped", "fatal"):
             # on a fatal error also release the channel, otherwise Start would
             # answer "already" and it could never be restarted
             _set(channel_id, status="stopped" if reason == "stopped" else "error", running=False)
+            save_state()
             return
 
         # reason == "renew": loop back to the top and create the next live video
@@ -551,6 +709,7 @@ def api():
                 "active": {"name": name, "access_token": access_token, "page_id": page_id, "input_url": input_url},
             }
         log.info(f"Channel added: id={cid} name={name}")
+        save_state()
         return reply({"ok": 1, "i": cid}, 201)
 
     if action == 'edit':
@@ -583,6 +742,7 @@ def api():
             running = bool(c["running"])
             stream_changed = bool(new_name or new_token or new_page or new_url)
         log.info(f"Channel edited: id={cid} (saved; stream settings apply at next rotation/start)")
+        save_state()
         if stream_changed:
             return reply({"ok": 1, "applied": 0, "pending": int(running)})
         return reply({"ok": 1, "applied": 1, "pending": 0})   # only the picture changed: done
@@ -602,6 +762,7 @@ def api():
             kill_process_group(proc)
         safe_end_live_video(access_token, live_video_id)
         log.info(f"Channel removed: id={cid}")
+        save_state()
         return reply({"ok": 1})
 
     if action == 'start':
@@ -654,6 +815,7 @@ def api():
             t = _launch_locked(cid, c)
         t.start()
         log.info(f"Channel start requested: id={cid} force={force}")
+        save_state()
         return reply({"ok": 1})
 
     if action == 'stop':
@@ -666,6 +828,7 @@ def api():
                 c["queued"] = False
                 c["status"] = "stopped"
                 log.info(f"Queued channel cancelled: id={cid}")
+                save_state()
                 return reply({"ok": 1})
             c["running"] = False
             c["status"] = "stopping"
@@ -673,6 +836,7 @@ def api():
         if proc and proc.poll() is None:
             kill_process_group(proc)
         log.info(f"Channel stop requested: id={cid}")
+        save_state()
         return reply({"ok": 1})
 
     if action == 'dash':
@@ -800,4 +964,5 @@ padding:14px 16px;margin-top:16px;}}
 
 
 if __name__ == '__main__':
+    load_state()
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 7860)), debug=False)
